@@ -1,0 +1,47 @@
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdata/
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+timeline.xctimeline
+playground.xcworkspace
+
+# CMake / C++
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+out/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# IDE / editors
+.idea/
+.vscode/
+*.code-workspace
+
+# Python (protocol tests)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OBS plugin local build artifacts
+plugin/build/
