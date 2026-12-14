@@ -172,5 +172,16 @@ inline socket_t connect_tcp(const char *ip, uint16_t port, int timeout_ms)
 	set_recv_timeout_ms(s, 500);
 	int one = 1;
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+#ifdef TCP_QUICKACK
+	/* Linux: disable delayed ACKs so the phone's TCP stack pushes the next frame sooner. */
+	setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, (const char *)&one, sizeof(one));
+#endif
+	/* Prefer lower glass-to-glass latency over deep socket buffering. */
+#ifdef _WIN32
+	int rcv = 256 * 1024;
+#else
+	int rcv = 256 * 1024;
+#endif
+	setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
 	return s;
 }

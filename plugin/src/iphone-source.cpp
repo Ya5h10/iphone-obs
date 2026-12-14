@@ -209,6 +209,7 @@ private:
 		}
 		switch (msg.type) {
 		case IOBS_TYPE_HELLO:
+			catching_up_ = false;
 			return on_hello(msg.hello);
 		case IOBS_TYPE_VIDEO:
 			on_video(msg.video);
@@ -221,10 +222,78 @@ private:
 		}
 	}
 
+	static bool payload_is_key_video(const uint8_t *payload, uint32_t len)
+	{
+		struct iobs_message msg;
+		if (iobs_parse_payload(payload, len, &msg) != 0)
+			return false;
+		return msg.type == IOBS_TYPE_VIDEO && (msg.video.flags & IOBS_FLAG_KEYFRAME) != 0;
+	}
+
+	static bool payload_is_hello(const uint8_t *payload, uint32_t len)
+	{
+		return len > 0 && payload[0] == IOBS_TYPE_HELLO;
+	}
+
+	void compact_buffer(std::vector<uint8_t> &acc, size_t &off)
+	{
+		if (off == 0)
+			return;
+		if (off >= acc.size()) {
+			acc.clear();
+			off = 0;
+			return;
+		}
+		acc.erase(acc.begin(), acc.begin() + (std::ptrdiff_t)off);
+		off = 0;
+	}
+
+	/* When TCP gets ahead of the decoder, drop late P-frames and resume on the next IDR. */
+	bool catch_up_if_needed(std::vector<uint8_t> &acc, size_t &off)
+	{
+		constexpr size_t kBacklogBytes = 256 * 1024;
+		const size_t pending = acc.size() - off;
+		if (!catching_up_ && pending < kBacklogBytes)
+			return true;
+
+		if (!catching_up_) {
+			catching_up_ = true;
+			decoder_.flush();
+			blog(LOG_INFO, "[iphone_obs_camera] TCP backlog %zu bytes; skipping to next keyframe", pending);
+		}
+
+		while (acc.size() - off >= 4) {
+			uint32_t len = iobs_read_u32(acc.data() + off);
+			if (len == 0 || len > IOBS_MAX_PAYLOAD)
+				return false;
+			size_t total = 4u + (size_t)len;
+			if (acc.size() - off < total)
+				break;
+
+			const uint8_t *payload = acc.data() + off + 4;
+			const bool keep = payload_is_hello(payload, len) || payload_is_key_video(payload, len);
+			if (!keep) {
+				/* Drop late non-key video (and unknown) frames. */
+				off += total;
+				continue;
+			}
+			/* Copy before compact: handle_payload reads the payload bytes. */
+			std::vector<uint8_t> kept(payload, payload + len);
+			off += total;
+			catching_up_ = false;
+			compact_buffer(acc, off);
+			return handle_payload(kept.data(), (uint32_t)kept.size());
+		}
+		compact_buffer(acc, off);
+		return true;
+	}
+
 	void read_loop(socket_t s, const std::string &ip, uint16_t port)
 	{
 		std::vector<uint8_t> acc;
 		acc.reserve(256 * 1024);
+		size_t off = 0;
+		catching_up_ = false;
 		uint8_t tmp[16 * 1024];
 		while (!stop_.load()) {
 			if (device_ip() != ip)
@@ -233,23 +302,34 @@ private:
 			if (phone && phone->tcp_port != port)
 				return;
 
-			if (acc.size() >= 4) {
-				uint32_t len = iobs_read_u32(acc.data());
+			if (!catch_up_if_needed(acc, off))
+				return;
+
+			if (acc.size() - off >= 4) {
+				uint32_t len = iobs_read_u32(acc.data() + off);
 				if (len == 0 || len > IOBS_MAX_PAYLOAD) {
 					blog(LOG_WARNING, "[iphone_obs_camera] illegal frame length %u", len);
 					return;
 				}
 				size_t total = 4u + (size_t)len;
-				if (acc.size() >= total) {
-					if (!handle_payload(acc.data() + 4, len))
+				if (acc.size() - off >= total) {
+					if (!handle_payload(acc.data() + off + 4, len))
 						return;
-					acc.erase(acc.begin(), acc.begin() + (std::ptrdiff_t)total);
+					off += total;
+					if (off > 64 * 1024)
+						compact_buffer(acc, off);
 					continue;
 				}
 			}
 
 			int n = recv(s, (char *)tmp, sizeof(tmp), 0);
 			if (n > 0) {
+#ifdef TCP_QUICKACK
+				int one = 1;
+				setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, (const char *)&one, sizeof(one));
+#endif
+				if (off > 0 && off + (size_t)n > acc.capacity() / 2)
+					compact_buffer(acc, off);
 				acc.insert(acc.end(), tmp, tmp + n);
 				continue;
 			}
@@ -266,22 +346,23 @@ private:
 		while (!stop_.load()) {
 			std::string ip = device_ip();
 			if (ip.empty()) {
-				sleep_ms(200, stop_);
+				sleep_ms(150, stop_);
 				continue;
 			}
 			auto phone = Discovery::instance().find(ip);
 			if (!phone) {
-				sleep_ms(200, stop_);
+				sleep_ms(150, stop_);
 				continue;
 			}
 			socket_t s = connect_tcp(phone->ip.c_str(), phone->tcp_port, 2000);
 			if (s == kInvalidSocket) {
-				sleep_ms(400, stop_);
+				sleep_ms(250, stop_);
 				continue;
 			}
 			publish_socket(s);
 			blog(LOG_INFO, "[iphone_obs_camera] connected to %s:%u", phone->ip.c_str(), phone->tcp_port);
 			decoder_.close();
+			catching_up_ = false;
 			read_loop(s, phone->ip, phone->tcp_port);
 			socket_t owned = take_socket();
 			if (owned != kInvalidSocket)
@@ -289,7 +370,8 @@ private:
 			decoder_.close();
 			clear_video();
 			blog(LOG_INFO, "[iphone_obs_camera] disconnected from %s", ip.c_str());
-			sleep_ms(300, stop_);
+			/* Short pause so a port-change reconnect is not delayed by an artificial sleep. */
+			sleep_ms(50, stop_);
 		}
 	}
 
@@ -301,6 +383,7 @@ private:
 	std::thread thread_;
 	socket_t sock_ = kInvalidSocket;
 	H264Decoder decoder_;
+	bool catching_up_ = false;
 	int decode_errors_ = 0;
 	int unsupported_ = 0;
 };
@@ -310,8 +393,8 @@ void fill_device_list(obs_property_t *list, IphoneSource *src)
 	obs_property_list_clear(list);
 	obs_property_list_add_string(list, obs_module_text("None"), "");
 	const auto phones = Discovery::instance().phones();
-	bool saw_current = src->device_ip().empty();
-	const std::string current = src->device_ip();
+	const std::string current = src ? src->device_ip() : std::string();
+	bool saw_current = current.empty();
 	for (const auto &phone : phones) {
 		if (phone.ip == current)
 			saw_current = true;

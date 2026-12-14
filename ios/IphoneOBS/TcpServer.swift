@@ -97,6 +97,8 @@ final class TcpServer {
     func sendVideo(annexB: Data, keyframe: Bool, ptsUs: UInt64) {
         queue.async {
             guard self.extradata != nil else { return }
+            // Drop late frames rather than queue: one in-flight send per client.
+            // Slow clients set needKeyframe and wait for the next IDR.
             let packet = WireProtocol.videoFrame(ptsUs: ptsUs, keyframe: keyframe, nal: annexB)
             for id in Array(self.clients.keys) {
                 guard var client = self.clients[id], client.helloSent else { continue }
@@ -113,12 +115,15 @@ final class TcpServer {
                 self.clients[id] = client
                 self.send(client.connection, packet) { [weak self] error in
                     guard let self else { return }
+                    if error != nil {
+                        self.drop(id)
+                        return
+                    }
                     if var current = self.clients[id] {
                         current.busy = false
                         self.clients[id] = current
-                    }
-                    if error != nil {
-                        self.drop(id)
+                        // Extradata may have changed while this frame was in flight.
+                        self.sendHelloIfPossible(id)
                     }
                 }
             }
@@ -145,14 +150,22 @@ final class TcpServer {
     }
 
     private func sendHelloIfPossible(_ id: UUID) {
-        guard var client = clients[id], let extradata, !client.helloSent else { return }
+        guard var client = clients[id], let extradata, !client.helloSent, !client.busy else { return }
         let hello = WireProtocol.helloFrame(width: width, height: height, fps: fps, extradata: extradata)
+        // Hold busy through hello so video cannot race ahead of parameter sets on the wire.
+        client.busy = true
         client.helloSent = true
         client.needKeyframe = true
         clients[id] = client
         send(client.connection, hello) { [weak self] error in
+            guard let self else { return }
             if error != nil {
-                self?.drop(id)
+                self.drop(id)
+                return
+            }
+            if var current = self.clients[id] {
+                current.busy = false
+                self.clients[id] = current
             }
         }
     }
