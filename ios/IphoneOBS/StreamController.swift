@@ -132,6 +132,8 @@ final class StreamController: ObservableObject {
     }
 
     private func stopStreaming() {
+        // Stop accepting frames before tearing down encoder/server so camera
+        // callbacks cannot race encode() against VTCompressionSessionInvalidate.
         setAcceptingFrames(false)
         beacon.stop()
         server.stop()

@@ -29,6 +29,9 @@ final class H264Encoder {
     }
 
     func start() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        invalidateLocked()
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -45,7 +48,12 @@ final class H264Encoder {
         guard status == noErr, let created else {
             throw CameraPipelineError.encoder(status)
         }
-        try configure(created)
+        do {
+            try configure(created)
+        } catch {
+            VTCompressionSessionInvalidate(created)
+            throw error
+        }
         let prepared = VTCompressionSessionPrepareToEncodeFrames(created)
         guard prepared == noErr else {
             VTCompressionSessionInvalidate(created)
@@ -53,17 +61,17 @@ final class H264Encoder {
         }
         session = created
         stopped = false
+        forceKeyframe = false
         warnedSize = false
         cachedAVCC = nil
+        sps = Data()
+        pps = Data()
     }
 
     func stop() {
-        stopped = true
-        forceKeyframe = false
-        guard let session else { return }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-        VTCompressionSessionInvalidate(session)
-        self.session = nil
+        lock.lock()
+        invalidateLocked()
+        lock.unlock()
     }
 
     deinit {
@@ -77,13 +85,26 @@ final class H264Encoder {
     }
 
     func encode(_ sampleBuffer: CMSampleBuffer) {
-        guard let session, !stopped else { return }
+        lock.lock()
+        guard let session, !stopped else {
+            lock.unlock()
+            return
+        }
+        let active = session
+        let force = consumeForceLocked()
+        lock.unlock()
+
         guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let bufferWidth = CVPixelBufferGetWidth(image)
         let bufferHeight = CVPixelBufferGetHeight(image)
         if bufferWidth != Int(width) || bufferHeight != Int(height) {
-            if !warnedSize {
+            lock.lock()
+            let shouldWarn = !warnedSize
+            if shouldWarn {
                 warnedSize = true
+            }
+            lock.unlock()
+            if shouldWarn {
                 onStatus?("Camera delivered \(bufferWidth)×\(bufferHeight), expected \(width)×\(height).")
             }
             return
@@ -92,11 +113,11 @@ final class H264Encoder {
         guard pts.isValid else { return }
         var info = VTEncodeInfoFlags()
         var properties: CFDictionary?
-        if consumeForce() {
+        if force {
             properties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
         }
         VTCompressionSessionEncodeFrame(
-            session,
+            active,
             imageBuffer: image,
             presentationTimeStamp: pts,
             duration: CMTime(value: 1, timescale: fps),
@@ -107,7 +128,11 @@ final class H264Encoder {
     }
 
     fileprivate func handleEncoded(_ sampleBuffer: CMSampleBuffer) {
-        guard !stopped else { return }
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
         let key = Self.isKeyframe(sampleBuffer)
         if let sets = Self.parameterSets(sampleBuffer) {
             sps = sets.sps
@@ -116,20 +141,46 @@ final class H264Encoder {
                cachedAVCC != record
             {
                 cachedAVCC = record
-                onConfiguration?(record)
+                let notify = record
+                lock.unlock()
+                onConfiguration?(notify)
+                lock.lock()
+                guard !stopped else {
+                    lock.unlock()
+                    return
+                }
             }
         }
-        guard let accessUnit = Self.annexB(sampleBuffer, keyframe: key, sps: sps, pps: pps) else { return }
+        let spsCopy = sps
+        let ppsCopy = pps
+        lock.unlock()
+
+        guard let accessUnit = Self.annexB(sampleBuffer, keyframe: key, sps: spsCopy, pps: ppsCopy) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let seconds = CMTimeGetSeconds(pts)
-        guard seconds.isFinite, seconds >= 0 else { return }
-        let micros = UInt64(seconds * 1_000_000.0)
+        guard pts.isValid else { return }
+        let microsTime = CMTimeConvertScale(pts, timescale: 1_000_000, method: .default)
+        guard microsTime.isValid, microsTime.value >= 0 else { return }
+        let micros = UInt64(microsTime.value)
         onAccessUnit?(accessUnit, key, micros)
+    }
+
+    private func invalidateLocked() {
+        stopped = true
+        forceKeyframe = false
+        cachedAVCC = nil
+        sps = Data()
+        pps = Data()
+        guard let session else { return }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(session)
+        self.session = nil
     }
 
     private func configure(_ session: VTCompressionSession) throws {
         try setBool(session, kVTCompressionPropertyKey_RealTime, true)
         try setBool(session, kVTCompressionPropertyKey_AllowFrameReordering, false)
+        // Zero-frame delay when supported; some encoders reject 0 and keep their default.
+        _ = try? setInt(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
         try setProfile(session)
         try setProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC)
         try setInt(session, kVTCompressionPropertyKey_AverageBitRate, 6_000_000)
@@ -137,6 +188,12 @@ final class H264Encoder {
         try setInt(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(fps))
         try setInt(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 1)
         setDataRateLimit(session)
+        // Best-effort: prefer encode speed when the property exists on this OS.
+        _ = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            value: kCFBooleanTrue
+        )
     }
 
     private func setProfile(_ session: VTCompressionSession) throws {
@@ -188,9 +245,7 @@ final class H264Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
     }
 
-    private func consumeForce() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+    private func consumeForceLocked() -> Bool {
         let value = forceKeyframe
         forceKeyframe = false
         return value

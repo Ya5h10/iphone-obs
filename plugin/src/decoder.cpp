@@ -23,6 +23,16 @@ void H264Decoder::close()
 		avcodec_free_context(&ctx_);
 }
 
+void H264Decoder::flush()
+{
+	if (ctx_)
+		avcodec_flush_buffers(ctx_);
+	if (pkt_)
+		av_packet_unref(pkt_);
+	if (frame_)
+		av_frame_unref(frame_);
+}
+
 bool H264Decoder::open_annexb(const uint8_t *extra, int extra_size)
 {
 	close();
@@ -41,6 +51,10 @@ bool H264Decoder::open_annexb(const uint8_t *extra, int extra_size)
 	ctx_->thread_count = 1;
 	ctx_->thread_type = 0;
 	ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+	/* Baseline / no B-frames on the wire; keep the decoder from assuming delay. */
+	ctx_->has_b_frames = 0;
+	ctx_->delay = 0;
 	if (extra && extra_size > 0) {
 		ctx_->extradata = static_cast<uint8_t *>(av_mallocz((size_t)extra_size + AV_INPUT_BUFFER_PADDING_SIZE));
 		if (!ctx_->extradata) {
