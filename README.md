@@ -15,7 +15,7 @@ iphone-obs/
 
 ## Install the iPhone app
 
-You need a Mac with Xcode 14 or newer, a physical iPhone (the simulator has no camera), and an Apple Developer account. This tree was written on Linux, so the Swift app has not been compiled here.
+You need a Mac with Xcode 14 or newer, a physical iPhone (the simulator has no camera), and an Apple Developer account. The app builds with Xcode 27.2 for iPhone and for the simulator. It has not been run on a physical iPhone yet.
 
 1. In the Apple Developer portal, register an App ID for `com.iphoneobs.app` (change the bundle id in the target if you prefer another one).
 2. Add the **Multicast Networking** capability to that App ID. Apple gates `com.apple.developer.networking.multicast`; request it at [developer.apple.com/contact/request/networking-multicast](https://developer.apple.com/contact/request/networking-multicast) if the toggle is missing. The app will not install until the provisioning profile includes it, and UDP discovery will not leave the phone without it.
@@ -41,48 +41,67 @@ Allow OBS through the firewall on UDP 47821 and outbound TCP to the phones. The 
 
 ## Build the plugin
 
-One C++ codebase (`plugin/`) builds the module `iphone_obs_camera` for macOS (`.so`), Windows (`.dll`), and Linux (`.so`). CMake finds LibObs (`OBS::libobs` or pkg-config `libobs`) and FFmpeg (`libavcodec`, `libavutil`).
+One C++ codebase (`plugin/`) builds the module `iphone_obs_camera` for macOS (`.plugin` bundle), Windows (`.dll`), and Linux (`.so`). CMake finds LibObs (`OBS::libobs` or pkg-config `libobs`) and FFmpeg (`libavcodec`, `libavutil`).
 
-Set `OBS_DIR` or `CMAKE_PREFIX_PATH` to the prefix that contains `lib/cmake/libobs/libobsConfig.cmake`. A stock OBS `.app` or Windows installer does not ship those headers; build OBS Studio (or install `libobs-dev` on Linux). Set `FFMPEG_ROOT` when pkg-config cannot see FFmpeg. It is a prefix with `include/libavcodec/avcodec.h` and the matching libraries.
+Set `OBS_DIR` or `CMAKE_PREFIX_PATH` to the prefix that contains `lib/cmake/libobs/libobsConfig.cmake` or, on macOS, `Frameworks/libobs.framework`. A stock OBS `.app` or Windows installer does not ship those headers; build OBS Studio (or install `libobs-dev` on Linux). Set `FFMPEG_ROOT` when pkg-config cannot see FFmpeg. It is a prefix with `include/libavcodec/avcodec.h` and the matching libraries.
 
 The installed layout from `cmake --install` is:
 
 | Platform | Binary | Data |
 | --- | --- | --- |
-| macOS | `iphone_obs_camera/bin/iphone_obs_camera.so` | `iphone_obs_camera/data/` |
+| macOS | `iphone_obs_camera.plugin/Contents/MacOS/iphone_obs_camera` | `iphone_obs_camera.plugin/Contents/Resources/` |
 | Windows and Linux | `iphone_obs_camera/bin/64bit/iphone_obs_camera.so` or `.dll` | `iphone_obs_camera/data/` |
 
-Copy that folder into the OBS user plugin directory:
+That bundle or folder goes into the OBS plugin directory:
 
 - macOS: `~/Library/Application Support/obs-studio/plugins/`
-- Windows: `%APPDATA%\obs-studio\plugins\`
+- Windows: `%PROGRAMDATA%\obs-studio\plugins\`
 - Linux: `~/.config/obs-studio/plugins/`
 
 Restart OBS. The source name is **iPhone OBS Camera**.
 
 ### macOS
 
-```bash
-brew install cmake pkg-config ffmpeg
-git clone --recursive https://github.com/obsproject/obs-studio.git
-cmake -S obs-studio -B obs-studio/build \
-  -DCMAKE_INSTALL_PREFIX="$HOME/obs-install" \
-  -DENABLE_BROWSER=OFF
-cmake --build obs-studio/build --config RelWithDebInfo
-cmake --install obs-studio/build --config RelWithDebInfo
+Verified on an Apple silicon Mac with Xcode 27.2 and the OBS 33.0.3 release. You need:
 
-cmake -S plugin -B plugin/build \
-  -DOBS_DIR="$HOME/obs-install" \
-  -DFFMPEG_ROOT="$(brew --prefix ffmpeg)"
-cmake --build plugin/build
-cmake --install plugin/build --prefix "$HOME/iphone-obs-plugin"
+- Xcode 26.5 or newer, which OBS 33 requires
+- [Homebrew](https://brew.sh)
+- OBS 33.0 or newer in `/Applications`, from [obsproject.com](https://obsproject.com/download) or `brew install --cask obs`
+
+Run these from the root of this repository. The first block builds only the OBS library that the plugin links to, not the OBS app. It puts `obs-studio` and `obs-dev` next to this repository.
+
+```bash
+brew install cmake
+git clone --recursive --branch 33.0.3 https://github.com/obsproject/obs-studio.git ../obs-studio
+cmake -S ../obs-studio -B ../obs-studio/build -G Xcode \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+  -DENABLE_FRONTEND=OFF \
+  -DENABLE_PLUGINS=OFF
+cmake --build ../obs-studio/build --config RelWithDebInfo --target obs-frontend-api
+cmake --install ../obs-studio/build --config RelWithDebInfo --component Development --prefix ../obs-dev
 ```
 
-`FFMPEG_ROOT` can be omitted when `pkg-config --exists libavcodec` succeeds.
+Then build the plugin and install it for your user:
+
+```bash
+cmake -S plugin -B plugin/build \
+  -DOBS_DIR="$(cd ../obs-dev && pwd)" \
+  -DFFMPEG_ROOT="$(echo "$(cd .. && pwd)"/obs-studio/.deps/obs-deps-2*)"
+cmake --build plugin/build
+cmake --install plugin/build --prefix "$HOME/Library/Application Support/obs-studio/plugins"
+```
+
+Quit OBS and open it again. If macOS asks whether OBS may find devices on local networks, click **Allow**. The plugin cannot reach the phones without it. You can change it later in System Settings → Privacy & Security → Local Network.
+
+- Do not leave out `--component Development`. Without it, CMake does not install the files that the plugin build needs.
+- `FFMPEG_ROOT` points at the FFmpeg that OBS downloaded during its configure step. The plugin then uses the FFmpeg inside `OBS.app`, so it does not need Homebrew's.
+- The build is for your Mac's own processor type only.
+- OBS refuses a plugin that was built against a newer minor version than its own. For an older OBS, try its version in place of `33.0.3`. Only 33.0.3 has been tested.
+- If you installed an earlier build of this plugin, delete the `iphone_obs_camera` folder (the one without `.plugin`) from the plugins directory. OBS ignores that layout on Apple silicon.
 
 ### Windows
 
-Use the x64 Visual Studio 2022 generator. `OBS_DIR` is the OBS install prefix. `FFMPEG_ROOT` is the obs-deps (or vcpkg) prefix that contains `include/libavcodec` and `lib/avcodec.lib`.
+These steps have not been run. Use the x64 Visual Studio 2022 generator. `OBS_DIR` is the OBS install prefix. `FFMPEG_ROOT` is the obs-deps (or vcpkg) prefix that contains `include/libavcodec` and `lib/avcodec.lib`.
 
 ```bat
 cmake -S plugin -B plugin\build -G "Visual Studio 17 2022" -A x64 ^
