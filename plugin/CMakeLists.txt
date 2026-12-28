@@ -16,6 +16,14 @@ endif()
 if(DEFINED ENV{OBS_DIR})
   list(APPEND CMAKE_PREFIX_PATH "$ENV{OBS_DIR}")
 endif()
+if(APPLE)
+  # OBS installs libobs.framework, which holds libobsConfig.cmake, under Frameworks/.
+  foreach(IOBS_OBS_PREFIX IN ITEMS "${OBS_DIR}" "$ENV{OBS_DIR}")
+    if(IOBS_OBS_PREFIX)
+      list(APPEND CMAKE_PREFIX_PATH "${IOBS_OBS_PREFIX}/Frameworks")
+    endif()
+  endforeach()
+endif()
 if(FFMPEG_ROOT)
   list(APPEND CMAKE_PREFIX_PATH "${FFMPEG_ROOT}")
 endif()
@@ -32,7 +40,9 @@ endif()
 
 set(IOBS_FFMPEG_TARGET "")
 find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
+# On macOS pkg-config finds Homebrew's FFmpeg, whose version can differ from the one inside OBS.app,
+# so an explicit FFMPEG_ROOT wins there.
+if(PkgConfig_FOUND AND NOT (APPLE AND (FFMPEG_ROOT OR DEFINED ENV{FFMPEG_ROOT})))
   pkg_check_modules(FFMPEG IMPORTED_TARGET libavcodec libavutil)
   if(TARGET PkgConfig::FFMPEG)
     set(IOBS_FFMPEG_TARGET PkgConfig::FFMPEG)
@@ -94,19 +104,28 @@ endif()
 
 set_target_properties(iphone_obs_camera PROPERTIES PREFIX "")
 if(APPLE)
-  set_target_properties(iphone_obs_camera PROPERTIES SUFFIX ".so")
-endif()
-
-if(APPLE)
-  set(IOBS_PLUGIN_BIN_DIR "iphone_obs_camera/bin")
+  # OBS on Apple silicon loads only .plugin bundles, with the data files in Contents/Resources.
+  set_target_properties(iphone_obs_camera PROPERTIES
+    BUNDLE TRUE
+    BUNDLE_EXTENSION plugin
+    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in")
+  file(GLOB_RECURSE IOBS_DATA_FILES CONFIGURE_DEPENDS
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/data" "${CMAKE_CURRENT_SOURCE_DIR}/data/*")
+  list(FILTER IOBS_DATA_FILES EXCLUDE REGEX "\\.DS_Store$")
+  foreach(IOBS_DATA_FILE IN LISTS IOBS_DATA_FILES)
+    get_filename_component(IOBS_DATA_SUBDIR "${IOBS_DATA_FILE}" DIRECTORY)
+    target_sources(iphone_obs_camera PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/data/${IOBS_DATA_FILE}")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/data/${IOBS_DATA_FILE}" PROPERTIES
+      MACOSX_PACKAGE_LOCATION "Resources/${IOBS_DATA_SUBDIR}")
+  endforeach()
+  install(TARGETS iphone_obs_camera LIBRARY DESTINATION ".")
 else()
   set(IOBS_PLUGIN_BIN_DIR "iphone_obs_camera/bin/64bit")
+  install(TARGETS iphone_obs_camera
+    LIBRARY DESTINATION "${IOBS_PLUGIN_BIN_DIR}"
+    RUNTIME DESTINATION "${IOBS_PLUGIN_BIN_DIR}")
+  install(DIRECTORY data/ DESTINATION "iphone_obs_camera/data")
 endif()
-
-install(TARGETS iphone_obs_camera
-  LIBRARY DESTINATION "${IOBS_PLUGIN_BIN_DIR}"
-  RUNTIME DESTINATION "${IOBS_PLUGIN_BIN_DIR}")
-install(DIRECTORY data/ DESTINATION "iphone_obs_camera/data")
 
 add_executable(iobs_protocol_test
   ../protocol/test_roundtrip.c
