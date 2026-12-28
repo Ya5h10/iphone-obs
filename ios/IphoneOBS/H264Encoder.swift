@@ -5,18 +5,36 @@ import Foundation
 import VideoToolbox
 
 /// Real-time Baseline H.264. No B-frames. Annex-B access units, keyframe about every 1s, ~6 Mbps.
+///
+/// `stop()` never waits for the encoder, so it is safe on the main thread. Each start gets its own
+/// `Session`, and output from a session that is no longer `current` is discarded.
 final class H264Encoder {
+    /// Called with `lock` held so that nothing is delivered after `stop()` returns.
+    /// Handlers must only hand the data off. They must not block or call back into the encoder.
     var onConfiguration: ((Data) -> Void)?
     var onAccessUnit: ((Data, Bool, UInt64) -> Void)?
     var onStatus: ((String) -> Void)?
 
-    private var session: VTCompressionSession?
+    fileprivate final class Session {
+        weak var owner: H264Encoder?
+        var compression: VTCompressionSession?
+        /// Serializes frame submission with teardown, so no frame reaches an invalidated session.
+        let queue = DispatchQueue(label: "iobs.encoder")
+        /// Used only by the output callback, which VideoToolbox runs one frame at a time.
+        var sps = Data()
+        var pps = Data()
+        var record: Data?
+
+        init(owner: H264Encoder) {
+            self.owner = owner
+        }
+    }
+
+    /// Guards the three properties below and delivery. Never held across a VideoToolbox call: the
+    /// output callback takes it, and VideoToolbox can wait for that callback.
     private let lock = NSLock()
+    private var current: Session?
     private var forceKeyframe = false
-    private var stopped = true
-    private var cachedAVCC: Data?
-    private var sps = Data()
-    private var pps = Data()
     private var warnedSize = false
     private let width: Int32
     private let height: Int32
@@ -29,9 +47,8 @@ final class H264Encoder {
     }
 
     func start() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        invalidateLocked()
+        stop()
+        let session = Session(owner: self)
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -42,7 +59,7 @@ final class H264Encoder {
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: h264OutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            refcon: Unmanaged.passUnretained(session).toOpaque(),
             compressionSessionOut: &created
         )
         guard status == noErr, let created else {
@@ -59,19 +76,29 @@ final class H264Encoder {
             VTCompressionSessionInvalidate(created)
             throw CameraPipelineError.encoder(prepared)
         }
-        session = created
-        stopped = false
+        session.compression = created
+        lock.lock()
+        current = session
         forceKeyframe = false
         warnedSize = false
-        cachedAVCC = nil
-        sps = Data()
-        pps = Data()
+        lock.unlock()
     }
 
+    /// Detaches the session and returns. Pending frames drain on the session's own queue.
     func stop() {
         lock.lock()
-        invalidateLocked()
+        let detached = current
+        current = nil
+        forceKeyframe = false
         lock.unlock()
+        guard let old = detached, let compression = old.compression else { return }
+        old.queue.async {
+            // The callback's refcon is unretained, so `old` must outlive the invalidate.
+            withExtendedLifetime(old) {
+                VTCompressionSessionCompleteFrames(compression, untilPresentationTimeStamp: .invalid)
+                VTCompressionSessionInvalidate(compression)
+            }
+        }
     }
 
     deinit {
@@ -85,24 +112,18 @@ final class H264Encoder {
     }
 
     func encode(_ sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        guard let session, !stopped else {
-            lock.unlock()
-            return
-        }
-        let active = session
-        let force = consumeForceLocked()
-        lock.unlock()
-
         guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lock.lock()
+        let candidate = current
+        lock.unlock()
+        guard let active = candidate, let compression = active.compression else { return }
+
         let bufferWidth = CVPixelBufferGetWidth(image)
         let bufferHeight = CVPixelBufferGetHeight(image)
         if bufferWidth != Int(width) || bufferHeight != Int(height) {
             lock.lock()
             let shouldWarn = !warnedSize
-            if shouldWarn {
-                warnedSize = true
-            }
+            warnedSize = true
             lock.unlock()
             if shouldWarn {
                 onStatus?("Camera delivered \(bufferWidth)×\(bufferHeight), expected \(width)×\(height).")
@@ -111,76 +132,70 @@ final class H264Encoder {
         }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isValid else { return }
-        var info = VTEncodeInfoFlags()
-        var properties: CFDictionary?
-        if force {
-            properties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+
+        active.queue.sync {
+            // If stop() runs after this check, its teardown is queued behind this block.
+            lock.lock()
+            guard current === active else {
+                lock.unlock()
+                return
+            }
+            let force = forceKeyframe
+            forceKeyframe = false
+            lock.unlock()
+
+            var info = VTEncodeInfoFlags()
+            var properties: CFDictionary?
+            if force {
+                properties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            }
+            VTCompressionSessionEncodeFrame(
+                compression,
+                imageBuffer: image,
+                presentationTimeStamp: pts,
+                duration: CMTime(value: 1, timescale: fps),
+                frameProperties: properties,
+                sourceFrameRefcon: nil,
+                infoFlagsOut: &info
+            )
         }
-        VTCompressionSessionEncodeFrame(
-            active,
-            imageBuffer: image,
-            presentationTimeStamp: pts,
-            duration: CMTime(value: 1, timescale: fps),
-            frameProperties: properties,
-            sourceFrameRefcon: nil,
-            infoFlagsOut: &info
-        )
     }
 
-    fileprivate func handleEncoded(_ sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        guard !stopped else {
-            lock.unlock()
-            return
-        }
+    fileprivate func handleEncoded(_ sampleBuffer: CMSampleBuffer, from session: Session) {
         let key = Self.isKeyframe(sampleBuffer)
         if let sets = Self.parameterSets(sampleBuffer) {
-            sps = sets.sps
-            pps = sets.pps
+            session.sps = sets.sps
+            session.pps = sets.pps
             if let record = WireProtocol.avcDecoderConfigurationRecord(sps: sets.sps, pps: sets.pps),
-               cachedAVCC != record
+               session.record != record
             {
-                cachedAVCC = record
-                let notify = record
-                lock.unlock()
-                onConfiguration?(notify)
-                lock.lock()
-                guard !stopped else {
-                    lock.unlock()
-                    return
-                }
+                session.record = record
+                deliver(from: session) { onConfiguration?(record) }
             }
         }
-        let spsCopy = sps
-        let ppsCopy = pps
-        lock.unlock()
-
-        guard let accessUnit = Self.annexB(sampleBuffer, keyframe: key, sps: spsCopy, pps: ppsCopy) else { return }
+        guard let accessUnit = Self.annexB(sampleBuffer, keyframe: key, sps: session.sps, pps: session.pps) else {
+            return
+        }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isValid else { return }
         let microsTime = CMTimeConvertScale(pts, timescale: 1_000_000, method: .default)
         guard microsTime.isValid, microsTime.value >= 0 else { return }
         let micros = UInt64(microsTime.value)
-        onAccessUnit?(accessUnit, key, micros)
+        deliver(from: session) { onAccessUnit?(accessUnit, key, micros) }
     }
 
-    private func invalidateLocked() {
-        stopped = true
-        forceKeyframe = false
-        cachedAVCC = nil
-        sps = Data()
-        pps = Data()
-        guard let session else { return }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-        VTCompressionSessionInvalidate(session)
-        self.session = nil
+    private func deliver(from session: Session, _ body: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard current === session else { return }
+        body()
     }
 
     private func configure(_ session: VTCompressionSession) throws {
         try setBool(session, kVTCompressionPropertyKey_RealTime, true)
         try setBool(session, kVTCompressionPropertyKey_AllowFrameReordering, false)
         // Zero-frame delay when supported; some encoders reject 0 and keep their default.
-        _ = try? setInt(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
+        try? setInt(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
         try setProfile(session)
         try setProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC)
         try setInt(session, kVTCompressionPropertyKey_AverageBitRate, 6_000_000)
@@ -243,12 +258,6 @@ final class H264Encoder {
         else { return }
         let limits = [byteCount, duration] as CFArray
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
-    }
-
-    private func consumeForceLocked() -> Bool {
-        let value = forceKeyframe
-        forceKeyframe = false
-        return value
     }
 
     private static func isKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {
@@ -340,6 +349,6 @@ private func h264OutputCallback(
     sampleBuffer: CMSampleBuffer?
 ) {
     guard status == noErr, let sampleBuffer, let refcon else { return }
-    let encoder = Unmanaged<H264Encoder>.fromOpaque(refcon).takeUnretainedValue()
-    encoder.handleEncoded(sampleBuffer)
+    let session = Unmanaged<H264Encoder.Session>.fromOpaque(refcon).takeUnretainedValue()
+    session.owner?.handleEncoded(sampleBuffer, from: session)
 }
