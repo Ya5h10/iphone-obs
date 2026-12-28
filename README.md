@@ -91,7 +91,7 @@ cmake --build plugin/build
 cmake --install plugin/build --prefix "$HOME/Library/Application Support/obs-studio/plugins"
 ```
 
-Quit OBS and open it again.
+Quit OBS and open it again. If macOS asks whether OBS may find devices on local networks, click **Allow**. The plugin cannot reach the phones without it. You can change it later in System Settings → Privacy & Security → Local Network.
 
 - Do not leave out `--component Development`. Without it, CMake does not install the files that the plugin build needs.
 - `FFMPEG_ROOT` points at the FFmpeg that OBS downloaded during its configure step. The plugin then uses the FFmpeg inside `OBS.app`, so it does not need Homebrew's.
