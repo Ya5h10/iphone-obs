@@ -94,4 +94,12 @@ Payload is the single byte `3`. `payload_length` is 1. The phone sends this when
 - 1920×1080, 30 fps, back camera
 - H.264 Baseline, CAVLC, `AllowFrameReordering` false
 - Real-time, average bitrate 6 Mbps, keyframe interval 30 frames and 1 second
+- Prefer `MaxFrameDelayCount` 0 when the encoder accepts it (no look-ahead hold)
 - Annex-B on the video messages; AVCDecoderConfigurationRecord on hello
+
+## Latency contract (both sides)
+
+- TCP: `TCP_NODELAY` on the phone listener and on the OBS client. No Nagle delay on either end.
+- Phone: at most one in-flight TCP send per OBS client. If a client is still draining a previous access unit, later units are dropped and that client waits for the next keyframe.
+- OBS: async unbuffered source. If the TCP receive buffer grows past ~256 KiB of unread framed data, the plugin flushes the decoder and skips to the next keyframe (or hello) instead of decoding the backlog.
+- Presentation timestamps are capture-clock microseconds; the plugin uses `pts_us * 1000` nanoseconds for OBS. There are no B-frames, so decode order matches display order.

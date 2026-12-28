@@ -17,6 +17,7 @@ public:
 
 	bool open_annexb(const uint8_t *extra, int extra_size);
 	void close();
+	void flush();
 	bool is_open() const { return ctx_ != nullptr; }
 	bool decode(const uint8_t *nal, int nal_size, int64_t pts_us, bool keyframe, void *user, FrameFn fn);
 	const std::string &last_error() const { return error_; }

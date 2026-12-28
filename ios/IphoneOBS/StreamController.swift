@@ -30,8 +30,8 @@ final class StreamController: ObservableObject {
     deinit {
         setAcceptingFrames(false)
         beacon.stop()
-        server.stop()
         encoder.stop()
+        server.stop()
         camera.stopRunning()
     }
 
@@ -134,8 +134,10 @@ final class StreamController: ObservableObject {
     private func stopStreaming() {
         setAcceptingFrames(false)
         beacon.stop()
-        server.stop()
+        // Encoder first: once it stops it delivers nothing more, so server.stop() clears the last
+        // of this session's parameter sets and none leak into the next one.
         encoder.stop()
+        server.stop()
         streaming = false
         listenPort = 0
         clientCount = 0

@@ -125,7 +125,8 @@ final class DiscoveryBeacon {
             if (flags & IFF_UP) == 0 || (flags & IFF_BROADCAST) == 0 || (flags & IFF_LOOPBACK) != 0 {
                 continue
             }
-            guard let broadcast = current.pointee.ifa_broadaddr,
+            // Darwin's `ifa_broadaddr` is a C macro for `ifa_dstaddr`, which Swift does not import.
+            guard let broadcast = current.pointee.ifa_dstaddr,
                   broadcast.pointee.sa_family == sa_family_t(AF_INET)
             else { continue }
             var address = broadcast.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }

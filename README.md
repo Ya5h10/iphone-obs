@@ -34,8 +34,8 @@ Each phone picks an ephemeral TCP port and broadcasts a beacon once a second to 
 2. In OBS, Sources → **+** → **iPhone OBS Camera**.
 3. Choose the phone. The list is filled from UDP beacons. A phone that has been silent for 3 seconds disappears. Press **Refresh** if you opened the dialog before the first beacon.
 4. Repeat **+** for each other phone. One source instance is one phone. Do not try to put two phones on one source.
-5. The source is async and unbuffered. It shows nothing until a frame decodes, and it shows nothing again after the TCP session drops. When that phone beacons again, the source reconnects, including after the phone restarts onto a new port.
-6. More than one OBS machine, or more than one source, may connect to the same phone. Each connection gets the same bitstream.
+5. The source is async and unbuffered. It shows nothing until a frame decodes, and it shows nothing again after the TCP session drops. When that phone beacons again, the source reconnects, including after the phone restarts onto a new port. If Wi-Fi stalls, the plugin drops late frames and resumes on the next keyframe instead of growing a decode queue.
+6. More than one OBS machine, or more than one source, may connect to the same phone. Each connection gets the same bitstream. A slow client does not block the others: the phone drops frames for that socket until the next keyframe.
 
 Allow OBS through the firewall on UDP 47821 and outbound TCP to the phones. The access point must not isolate clients, or the broadcast and the TCP session never meet.
 
